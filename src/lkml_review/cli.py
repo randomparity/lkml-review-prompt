@@ -37,11 +37,11 @@ def _do_fetch(spec: ExtractionSpec, workdir: Path) -> int:
     now = datetime.now(UTC)
     try:
         with _client() as client:
-            selected = fetch_candidates(client, LORE, workdir, spec, query, now=now)
+            result = fetch_candidates(client, LORE, workdir, spec, query, now=now)
     except BreadthExceeded as exc:
         raise click.ClickException(str(exc)) from exc
-    click.echo(f"fetched: {len(selected)} threads")
-    return len(selected)
+    click.echo(f"fetched: {len(result.threads)} threads, failed: {result.failed}")
+    return len(result.threads)
 
 
 def _do_extract(spec: ExtractionSpec, workdir: Path) -> Corpus:

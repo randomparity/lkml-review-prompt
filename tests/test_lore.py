@@ -95,9 +95,9 @@ def test_fetch_dedups_threads_and_ranks_by_last_date(tmp_path):
     spec = ExtractionSpec(list_name="linux-mm", path_globs=("mm/x*",), max_threads=10)
     now = datetime(2024, 2, 1, tzinfo=UTC)
     with httpx.Client() as client:
-        selected = fetch_candidates(client, BASE, tmp_path, spec, "dfn:x", now=now)
+        result = fetch_candidates(client, BASE, tmp_path, spec, "dfn:x", now=now)
     # a2 was never fetched separately (covered by thread a); ranked newest-first.
-    assert [t.root_msgid for t in selected] == ["a1@x", "b1@x"]
+    assert [t.root_msgid for t in result.threads] == ["a1@x", "b1@x"]
 
 
 def test_write_manifest_lists_selected_threads(tmp_path):
@@ -128,6 +128,44 @@ def test_second_run_reuses_cache_for_nonroot_hit(tmp_path):
 
 
 @respx.mock
+def test_search_retries_on_429_then_succeeds():
+    route = respx.get(f"{BASE}/linux-mm/")
+    route.side_effect = [
+        httpx.Response(429),
+        httpx.Response(200, text=_feed([("m@x", "2024-01-01T00:00:00Z")])),
+    ]
+    with httpx.Client() as client:
+        hits = search_hits(client, BASE, "linux-mm", "dfn:x", max_hits=2000)
+    assert hits == [("m@x", "2024-01-01T00:00:00Z")]
+    assert route.call_count == 2
+
+
+@respx.mock
+def test_search_raises_after_exhausting_retries():
+    route = respx.get(f"{BASE}/linux-mm/")
+    route.side_effect = [httpx.Response(503), httpx.Response(503), httpx.Response(503)]
+    with httpx.Client() as client, pytest.raises(httpx.HTTPStatusError):
+        search_hits(client, BASE, "linux-mm", "dfn:x", max_hits=2000)
+    assert route.call_count == 3
+
+
+@respx.mock
+def test_download_failure_is_counted(tmp_path):
+    respx.get(f"{BASE}/linux-mm/", params__contains={"x": "A"}).respond(
+        text=_feed([("a@x", "2024-01-01T00:00:00Z")])
+    )
+    respx.get(f"{BASE}/linux-mm/a@x/t.mbox.gz").mock(
+        side_effect=[httpx.Response(500), httpx.Response(500), httpx.Response(500)]
+    )
+    spec = ExtractionSpec(list_name="linux-mm", path_globs=("mm/x*",), max_threads=5)
+    now = datetime(2024, 2, 1, tzinfo=UTC)
+    with httpx.Client() as client:
+        result = fetch_candidates(client, BASE, tmp_path, spec, "dfn:x", now=now)
+    assert result.threads == []
+    assert result.failed == 1
+
+
+@respx.mock
 def test_ranking_uses_true_instant_across_offsets(tmp_path):
     feed = _feed([("p@x", "x"), ("q@x", "x")])
     respx.get(f"{BASE}/linux-mm/", params__contains={"x": "A"}).respond(text=feed)
@@ -138,5 +176,5 @@ def test_ranking_uses_true_instant_across_offsets(tmp_path):
     spec = ExtractionSpec(list_name="linux-mm", path_globs=("mm/x*",), max_threads=10)
     now = datetime(2024, 2, 1, tzinfo=UTC)
     with httpx.Client() as client:
-        selected = fetch_candidates(client, BASE, tmp_path, spec, "dfn:x", now=now)
-    assert [t.root_msgid for t in selected] == ["q@x", "p@x"]  # q is truly newer
+        result = fetch_candidates(client, BASE, tmp_path, spec, "dfn:x", now=now)
+    assert [t.root_msgid for t in result.threads] == ["q@x", "p@x"]  # q is truly newer

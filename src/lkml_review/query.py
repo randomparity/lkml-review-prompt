@@ -28,7 +28,8 @@ def build_query(spec: ExtractionSpec) -> str:
 
     Date is intentionally omitted (filtered locally on whole threads).
     """
-    dfn = " OR ".join(f"dfn:{path_to_dfn_token(p)}" for p in spec.path_globs)
+    tokens = list(dict.fromkeys(path_to_dfn_token(p) for p in spec.path_globs))
+    dfn = " OR ".join(f"dfn:{t}" for t in tokens)
     parts = [f"({dfn})"]
     if spec.keywords:
         parts.insert(0, "(" + " OR ".join(spec.keywords) + ")")

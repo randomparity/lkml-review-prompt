@@ -34,3 +34,10 @@ def test_build_query_keywords_and_paths():
         list_name="linux-mm", path_globs=("mm/hugetlb*",), keywords=("race", "refcount")
     )
     assert build_query(spec) == "(race OR refcount) AND (dfn:hugetlb)"
+
+
+def test_build_query_dedups_repeated_dfn_tokens():
+    spec = ExtractionSpec(
+        list_name="linux-mm", path_globs=("mm/hugetlb*", "include/linux/hugetlb*")
+    )
+    assert build_query(spec) == "(dfn:hugetlb)"

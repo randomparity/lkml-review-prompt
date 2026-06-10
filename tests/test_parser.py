@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from lkml_review.parser import detect_patch, parse_mbox
+from lkml_review.parser import detect_patch, parse_mbox, strip_quotes
 
 FIX = Path(__file__).parent / "fixtures"
 
@@ -30,3 +30,30 @@ def test_detect_patch_false_for_plain_reply():
     assert is_patch is False
     assert paths == ()
     assert diffstat == ""
+
+
+def test_strip_quotes_keeps_inline_reply_context():
+    body = (
+        "> @@ -100,7 +100,7 @@ void put_hugetlb(struct page *p)\n"
+        "> -\tatomic_dec(&p->count);\n"
+        "> +\tatomic_dec_and_test(&p->count);\n"
+        "This still races with the fault path.\n"
+    )
+    out = strip_quotes(body, context_lines=8)
+    assert "atomic_dec_and_test" in out  # quoted hunk kept as context
+    assert "This still races with the fault path." in out
+
+
+def test_strip_quotes_drops_orphan_trailing_quote():
+    body = "Looks good to me.\n> some earlier message\n> that nobody replied under\n"
+    out = strip_quotes(body, context_lines=8)
+    assert "Looks good to me." in out
+    assert "some earlier message" not in out
+
+
+def test_strip_quotes_trims_long_quote_to_context_window():
+    quoted = "".join(f"> line {i}\n" for i in range(20))
+    body = quoted + "My comment here.\n"
+    out = strip_quotes(body, context_lines=3)
+    assert "line 19" in out and "line 0" not in out  # only last 3 quoted lines kept
+    assert "My comment here." in out

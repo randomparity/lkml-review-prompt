@@ -87,6 +87,42 @@ def parse_message(block: bytes) -> Message:
     )
 
 
+def _is_quote(line: str) -> bool:
+    return line.lstrip().startswith(">")
+
+
+def strip_quotes(body: str, context_lines: int = 8) -> str:
+    """Collapse quoted text, keeping a quoted block only when reviewer text
+    follows it inline (so the comment keeps the hunk it replies to).
+
+    A quoted block is retained, trimmed to its last `context_lines`, only if the
+    next block is unquoted reviewer text. Orphan/trailing quoted blocks are
+    dropped.
+    """
+    lines = body.splitlines()
+    blocks: list[tuple[bool, list[str]]] = []
+    for line in lines:
+        quoted = _is_quote(line)
+        if blocks and blocks[-1][0] == quoted:
+            blocks[-1][1].append(line)
+        else:
+            blocks.append((quoted, [line]))
+
+    out: list[str] = []
+    for i, (quoted, content) in enumerate(blocks):
+        if not quoted:
+            out.extend(content)
+            continue
+        next_is_reply = (
+            i + 1 < len(blocks)
+            and not blocks[i + 1][0]
+            and any(s.strip() for s in blocks[i + 1][1])
+        )
+        if next_is_reply:
+            out.extend(content[-context_lines:])
+    return "\n".join(out).strip() + "\n"
+
+
 def parse_mbox(data: bytes) -> list[Message]:
     """Parse all messages in an mbox blob into Message objects."""
     return [parse_message(block) for block in split_mbox(data)]

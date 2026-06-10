@@ -1,0 +1,21 @@
+From mboxrd@z Thu Jan  1 00:00:00 1970
+From: Alice Dev <alice@example.org>
+To: linux-mm@kvack.org
+Subject: [PATCH v2 1/1] mm/hugetlb: fix refcount race
+Date: Mon, 15 Jan 2024 10:00:00 +0000
+Message-ID: <patch-v2@example.org>
+
+Fix a refcount race in hugetlb teardown.
+
+Signed-off-by: Alice Dev <alice@example.org>
+---
+ mm/hugetlb.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/mm/hugetlb.c b/mm/hugetlb.c
+index 1234567..89abcde 100644
+--- a/mm/hugetlb.c
++++ b/mm/hugetlb.c
+@@ -100,7 +100,7 @@ void put_hugetlb(struct page *p)
+-	atomic_dec(&p->count);
++	atomic_dec_and_test(&p->count);

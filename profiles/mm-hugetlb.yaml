@@ -1,0 +1,7 @@
+list: linux-mm
+paths: ["mm/hugetlb*", "include/linux/hugetlb*"]
+keywords: ["race", "refcount"]
+min_replies: 2
+max_threads: 50
+max_hits: 2000
+series_window_days: 120

@@ -1,0 +1,42 @@
+[project]
+name = "lkml-review"
+version = "0.1.0"
+description = "Extract LKML review threads into a corpus and digests for LLM-assisted code review"
+readme = "README.md"
+authors = [
+    { name = "David Christensen", email = "randomparity@gmail.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "httpx==0.28.1",
+    "pyyaml==6.0.3",
+    "click==8.4.1",
+    "defusedxml==0.7.1",
+]
+
+[project.scripts]
+lkml-review = "lkml_review.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.11,<0.12"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest==9.0.3",
+    "respx==0.23.1",
+    "ruff==0.15.16",
+    "ty==0.0.47",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "PTH"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["live: hits the real lore.kernel.org (excluded from CI; run manually)"]
+addopts = "-m 'not live'"

@@ -7,7 +7,16 @@ import pytest
 import respx
 
 from lkml_review.errors import BreadthExceeded
-from lkml_review.lore import download_thread, raw_path, search_hits, store_thread, write_index
+from lkml_review.lore import (
+    download_thread,
+    fetch_candidates,
+    raw_path,
+    search_hits,
+    store_thread,
+    write_index,
+    write_manifest,
+)
+from lkml_review.models import ExtractionSpec
 
 BASE = "https://lore.kernel.org"
 NS = 'xmlns="http://www.w3.org/2005/Atom"'
@@ -62,3 +71,36 @@ def test_write_index_atomic_roundtrip(tmp_path):
     write_index(tmp_path, {"hash1": entry})
     data = json.loads((tmp_path / "index.json").read_text())
     assert data["hash1"]["msgid"] == "root@x"
+
+
+@respx.mock
+def test_fetch_dedups_threads_and_ranks_by_last_date(tmp_path):
+    # Two hits belong to ONE thread; one hit to another. Each thread fetched once.
+    feed = _feed(
+        [
+            ("a1@x", "2024-01-15T00:00:00Z"),
+            ("a2@x", "2024-01-16T00:00:00Z"),
+            ("b1@x", "2024-01-10T00:00:00Z"),
+        ]
+    )
+    respx.get(f"{BASE}/linux-mm/", params__contains={"x": "A"}).respond(text=feed)
+    thread_a = (
+        b"From x\nMessage-ID: <a1@x>\nDate: Mon, 15 Jan 2024 00:00:00 +0000\n\np\n"
+        b"\nFrom x\nMessage-ID: <a2@x>\nIn-Reply-To: <a1@x>\n"
+        b"Date: Tue, 16 Jan 2024 00:00:00 +0000\n\nr\n"
+    )
+    thread_b = b"From x\nMessage-ID: <b1@x>\nDate: Wed, 10 Jan 2024 00:00:00 +0000\n\np\n"
+    respx.get(f"{BASE}/linux-mm/a1@x/t.mbox.gz").respond(content=gzip.compress(thread_a))
+    respx.get(f"{BASE}/linux-mm/b1@x/t.mbox.gz").respond(content=gzip.compress(thread_b))
+    spec = ExtractionSpec(list_name="linux-mm", path_globs=("mm/x*",), max_threads=10)
+    now = datetime(2024, 2, 1, tzinfo=UTC)
+    with httpx.Client() as client:
+        selected = fetch_candidates(client, BASE, tmp_path, spec, "dfn:x", now=now)
+    # a2 was never fetched separately (covered by thread a); ranked newest-first.
+    assert [t.root_msgid for t in selected] == ["a1@x", "b1@x"]
+
+
+def test_write_manifest_lists_selected_threads(tmp_path):
+    write_manifest(tmp_path, ["a1@x", "b1@x"])
+    data = json.loads((tmp_path / "manifest.json").read_text())
+    assert data["threads"] == ["a1@x", "b1@x"]

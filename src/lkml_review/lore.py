@@ -1,6 +1,7 @@
 import gzip
 import hashlib
 import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote
@@ -9,6 +10,8 @@ import httpx
 from defusedxml import ElementTree  # hardened against XXE / billion-laughs
 
 from lkml_review.errors import BreadthExceeded
+from lkml_review.models import ExtractionSpec, Thread
+from lkml_review.parser import build_thread, parse_mbox
 
 _ATOM = "{http://www.w3.org/2005/Atom}"
 _PAGE = 200
@@ -98,3 +101,101 @@ def write_index(workdir: Path, index: dict[str, dict[str, Any]]) -> None:
 def read_index(workdir: Path) -> dict[str, dict[str, Any]]:
     path = workdir / "index.json"
     return json.loads(path.read_text()) if path.exists() else {}
+
+
+def write_manifest(workdir: Path, root_msgids: list[str]) -> None:
+    """Persist the per-run corpus membership list atomically."""
+    _atomic_write(
+        workdir / "manifest.json",
+        json.dumps({"threads": root_msgids}, indent=2).encode(),
+    )
+
+
+def read_manifest(workdir: Path) -> list[str]:
+    path = workdir / "manifest.json"
+    return json.loads(path.read_text())["threads"] if path.exists() else []
+
+
+def _last_date(thread: Thread) -> str:
+    return max((m.date for m in thread.messages), default="")
+
+
+def _within_window(last_date: str, now: datetime, days: int) -> bool:
+    if not last_date:
+        return True
+    try:
+        dt = datetime.fromisoformat(last_date)
+    except ValueError:
+        return True
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return now - dt <= timedelta(days=days)
+
+
+def _load_or_download(
+    client: httpx.Client,
+    base_url: str,
+    workdir: Path,
+    spec: ExtractionSpec,
+    msgid: str,
+    index: dict[str, dict[str, Any]],
+    now: datetime,
+    refresh: bool,
+) -> Thread | None:
+    """Reuse a cached thread unless missing or inside the refresh window."""
+    cached_path = raw_path(workdir, msgid)
+    h = thread_hash(msgid)
+    fresh_enough = (
+        not refresh
+        and cached_path.exists()
+        and h in index
+        and not _within_window(index[h].get("last_date", ""), now, spec.refresh_days)
+    )
+    if fresh_enough:
+        thread = build_thread(parse_mbox(cached_path.read_bytes()))
+    else:
+        try:
+            data = download_thread(client, base_url, spec.list_name, msgid)
+        except httpx.HTTPError:
+            return None
+        thread = build_thread(parse_mbox(data))
+        store_thread(workdir, thread.root_msgid, data)
+    index[thread_hash(thread.root_msgid)] = {
+        "msgid": thread.root_msgid,
+        "last_date": _last_date(thread),
+        "fetched_at": now.isoformat(),
+    }
+    return thread
+
+
+def fetch_candidates(
+    client: httpx.Client,
+    base_url: str,
+    workdir: Path,
+    spec: ExtractionSpec,
+    query: str,
+    now: datetime,
+    refresh: bool = False,
+) -> list[Thread]:
+    """Search, dedup hits to threads (each downloaded once), rank by true
+    last-message date, keep top max_threads, persist raw + index + manifest.
+    """
+    hits = search_hits(client, base_url, spec.list_name, query, spec.max_hits)
+    index = read_index(workdir)
+    covered: set[str] = set()
+    candidates: list[Thread] = []
+
+    for msgid, _ in hits:
+        if msgid in covered:
+            continue
+        thread = _load_or_download(client, base_url, workdir, spec, msgid, index, now, refresh)
+        if thread is None:
+            continue
+        covered.update(m.msgid for m in thread.messages)
+        candidates.append(thread)
+
+    candidates.sort(key=_last_date, reverse=True)
+    selected = candidates[: spec.max_threads]
+    write_index(workdir, index)
+    write_manifest(workdir, [t.root_msgid for t in selected])
+    return selected

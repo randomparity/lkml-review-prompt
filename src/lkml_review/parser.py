@@ -1,14 +1,16 @@
 import re
+from dataclasses import replace
 from email import message_from_bytes, policy
 from email.message import EmailMessage
-from email.utils import parsedate_to_datetime
+from email.utils import parseaddr, parsedate_to_datetime
 
-from lkml_review.models import Message
+from lkml_review.models import Message, Thread
 
 _FROM_LINE = re.compile(rb"^From .*?$\r?\n", re.MULTILINE)
 _DIFF_GIT = re.compile(r"^diff --git a/(?P<a>\S+) b/(?P<b>\S+)", re.MULTILINE)
 _DIFFSTAT_LINE = re.compile(r"^ \S.* \| +\d+ ?[+-]*$", re.MULTILINE)
 _DIFFSTAT_SUMMARY = re.compile(r"^ \d+ files? changed.*$", re.MULTILINE)
+_VERSION = re.compile(r"\bv(\d+)\b", re.IGNORECASE)
 
 
 def split_mbox(data: bytes) -> list[bytes]:
@@ -126,3 +128,44 @@ def strip_quotes(body: str, context_lines: int = 8) -> str:
 def parse_mbox(data: bytes) -> list[Message]:
     """Parse all messages in an mbox blob into Message objects."""
     return [parse_message(block) for block in split_mbox(data)]
+
+
+def _email_of(author: str) -> str:
+    return parseaddr(author)[1].lower()
+
+
+def _series_info(subject: str) -> str:
+    bracket = subject[subject.find("[") : subject.find("]") + 1] if "[" in subject else subject
+    m = _VERSION.search(bracket)
+    return f"v{int(m.group(1))}" if m else ("v1" if "[PATCH" in subject.upper() else "")
+
+
+def build_thread(messages: list[Message]) -> Thread:
+    """Assemble parsed messages into a Thread: pick the root, order by date,
+    assign review/author-reply roles, and collect participants + touched paths.
+    """
+    ordered = sorted(messages, key=lambda m: m.date)
+    ids = {m.msgid for m in ordered}
+    roots = [m for m in ordered if not m.in_reply_to or m.in_reply_to not in ids]
+    root = next((m for m in roots if m.is_patch), roots[0] if roots else ordered[0])
+
+    patch_author = next((_email_of(m.author) for m in ordered if m.is_patch), None)
+    rebuilt: list[Message] = []
+    for m in ordered:
+        if m.is_patch:
+            rebuilt.append(m)
+        elif patch_author and _email_of(m.author) == patch_author:
+            rebuilt.append(replace(m, role="author-reply"))
+        else:
+            rebuilt.append(replace(m, role="review"))
+
+    participants = tuple(dict.fromkeys(m.author for m in ordered))
+    touched = tuple(dict.fromkeys(p for m in ordered for p in m.patch_paths))
+    return Thread(
+        root_msgid=root.msgid,
+        subject=root.subject,
+        series_info=_series_info(root.subject),
+        messages=tuple(rebuilt),
+        participants=participants,
+        touched_paths=touched,
+    )

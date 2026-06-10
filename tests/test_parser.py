@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from lkml_review.parser import detect_patch, parse_mbox, strip_quotes
+from lkml_review.parser import build_thread, detect_patch, parse_mbox, strip_quotes
 
 FIX = Path(__file__).parent / "fixtures"
 
@@ -57,3 +57,33 @@ def test_strip_quotes_trims_long_quote_to_context_window():
     out = strip_quotes(body, context_lines=3)
     assert "line 19" in out and "line 0" not in out  # only last 3 quoted lines kept
     assert "My comment here." in out
+
+
+def test_build_thread_assigns_root_roles_and_metadata():
+    msgs = parse_mbox((FIX / "review_thread.mbox").read_bytes())
+    thread = build_thread(msgs)
+    assert thread.root_msgid == "patch-v2@example.org"
+    assert thread.series_info == "v2"
+    assert thread.touched_paths == ("mm/hugetlb.c",)
+    assert set(thread.participants) == {
+        "Alice Dev <alice@example.org>",
+        "Bob Reviewer <bob@example.org>",
+    }
+    roles = {m.msgid: m.role for m in thread.messages}
+    assert roles["patch-v2@example.org"] == "patch"
+    assert roles["review-1@example.org"] == "review"
+
+
+def test_author_reply_role():
+    msgs = parse_mbox((FIX / "review_thread.mbox").read_bytes())
+    from dataclasses import replace
+
+    self_reply = replace(
+        msgs[1],
+        msgid="self@example.org",
+        author="Alice Dev <alice@example.org>",
+        in_reply_to="review-1@example.org",
+    )
+    thread = build_thread([*msgs, self_reply])
+    roles = {m.msgid: m.role for m in thread.messages}
+    assert roles["self@example.org"] == "author-reply"

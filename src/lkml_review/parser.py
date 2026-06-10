@@ -6,6 +6,9 @@ from email.utils import parsedate_to_datetime
 from lkml_review.models import Message
 
 _FROM_LINE = re.compile(rb"^From .*?$\r?\n", re.MULTILINE)
+_DIFF_GIT = re.compile(r"^diff --git a/(?P<a>\S+) b/(?P<b>\S+)", re.MULTILINE)
+_DIFFSTAT_LINE = re.compile(r"^ \S.* \| +\d+ ?[+-]*$", re.MULTILINE)
+_DIFFSTAT_SUMMARY = re.compile(r"^ \d+ files? changed.*$", re.MULTILINE)
 
 
 def split_mbox(data: bytes) -> list[bytes]:
@@ -47,21 +50,40 @@ def _body_text(msg: EmailMessage) -> str:
     return payload if isinstance(payload, str) else ""
 
 
+def detect_patch(subject: str, body: str) -> tuple[bool, tuple[str, ...], str]:
+    """Return (is_patch, touched_paths, diffstat_text) for a message body.
+
+    A message is a patch if it carries a `diff --git` hunk or its subject is a
+    `[PATCH ...]`. Paths come from the diff headers (authoritative); the diffstat
+    text is the human-readable summary block when present.
+    """
+    diff_paths = tuple(dict.fromkeys(m.group("b") for m in _DIFF_GIT.finditer(body)))
+    is_patch = bool(diff_paths) or subject.lstrip().upper().startswith("[PATCH")
+    if not is_patch:
+        return False, (), ""
+    stat_lines = _DIFFSTAT_LINE.findall(body)
+    summary = _DIFFSTAT_SUMMARY.search(body)
+    diffstat = "\n".join(stat_lines + ([summary.group(0)] if summary else [])).strip()
+    return True, diff_paths, diffstat
+
+
 def parse_message(block: bytes) -> Message:
-    """Parse one mbox message block into a Message (role/patch fields filled later)."""
+    """Parse one mbox message block into a Message with patch detection."""
     msg = message_from_bytes(block, policy=policy.default)
     body = _body_text(msg)
+    subject = str(msg.get("Subject", "")).strip()
+    is_patch, patch_paths, diffstat = detect_patch(subject, body)
     return Message(
         msgid=_clean_msgid(msg.get("Message-ID")) or "",
         author=str(msg.get("From", "")).strip(),
         date=_iso_date(msg),
-        subject=str(msg.get("Subject", "")).strip(),
+        subject=subject,
         in_reply_to=_clean_msgid(msg.get("In-Reply-To")),
         body_text=body,
-        is_patch=False,
-        patch_paths=(),
-        diffstat="",
-        role="review",
+        is_patch=is_patch,
+        patch_paths=patch_paths,
+        diffstat=diffstat,
+        role="patch" if is_patch else "review",
     )
 
 

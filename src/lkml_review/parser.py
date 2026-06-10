@@ -1,5 +1,6 @@
 import re
 from dataclasses import replace
+from datetime import UTC, datetime
 from email import message_from_bytes, policy
 from email.message import EmailMessage
 from email.utils import parseaddr, parsedate_to_datetime
@@ -134,17 +135,30 @@ def _email_of(author: str) -> str:
     return parseaddr(author)[1].lower()
 
 
+def _date_key(date: str) -> datetime:
+    """Sort key: parse to an aware datetime; naive→UTC; missing/bad sorts last."""
+    if not date:
+        return datetime.max.replace(tzinfo=UTC)
+    try:
+        dt = datetime.fromisoformat(date)
+    except ValueError:
+        return datetime.max.replace(tzinfo=UTC)
+    return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
+
+
 def _series_info(subject: str) -> str:
-    bracket = subject[subject.find("[") : subject.find("]") + 1] if "[" in subject else subject
-    m = _VERSION.search(bracket)
-    return f"v{int(m.group(1))}" if m else ("v1" if "[PATCH" in subject.upper() else "")
+    for bracket in re.findall(r"\[[^\]]*\]", subject):
+        m = _VERSION.search(bracket)
+        if m:
+            return f"v{int(m.group(1))}"
+    return "v1" if "[PATCH" in subject.upper() else ""
 
 
 def build_thread(messages: list[Message]) -> Thread:
     """Assemble parsed messages into a Thread: pick the root, order by date,
     assign review/author-reply roles, and collect participants + touched paths.
     """
-    ordered = sorted(messages, key=lambda m: m.date)
+    ordered = sorted(messages, key=lambda m: _date_key(m.date))
     ids = {m.msgid for m in ordered}
     roots = [m for m in ordered if not m.in_reply_to or m.in_reply_to not in ids]
     root = next((m for m in roots if m.is_patch), roots[0] if roots else ordered[0])

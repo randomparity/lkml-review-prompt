@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from lkml_review.parser import build_thread, detect_patch, parse_mbox, strip_quotes
+from lkml_review.parser import _series_info, build_thread, detect_patch, parse_mbox, strip_quotes
 
 FIX = Path(__file__).parent / "fixtures"
 
@@ -87,3 +87,51 @@ def test_author_reply_role():
     thread = build_thread([*msgs, self_reply])
     roles = {m.msgid: m.role for m in thread.messages}
     assert roles["self@example.org"] == "author-reply"
+
+
+def test_series_info_finds_version_in_any_bracket():
+    assert _series_info("[RFC] [PATCH v3] mm: foo") == "v3"
+    assert _series_info("Re: [PATCH v2 3/5] x") == "v2"
+    assert _series_info("[PATCH] x") == "v1"
+    assert _series_info("Re: just a question") == ""
+
+
+def test_series_info_ignores_version_token_in_prose():
+    # 'v2' here is prose, not a series version → no bracket carries a version
+    assert _series_info("[PATCH] add v2 of the wire format") == "v1"
+
+
+def test_build_thread_orders_missing_dates_last_not_first():
+    from lkml_review.models import Message
+    from lkml_review.parser import build_thread
+
+    patch = Message(
+        msgid="p@x",
+        author="Alice <a@e>",
+        date="2024-01-15T10:00:00+00:00",
+        subject="[PATCH] x",
+        in_reply_to=None,
+        body_text="",
+        is_patch=True,
+        patch_paths=("mm/x.c",),
+        diffstat="",
+        role="patch",
+    )
+    nodate = Message(
+        msgid="nodate@x",
+        author="Bob <b@e>",
+        date="",
+        subject="Re: x",
+        in_reply_to="p@x",
+        body_text="",
+        is_patch=False,
+        patch_paths=(),
+        diffstat="",
+        role="review",
+    )
+    thread = build_thread([nodate, patch])
+    # patch (real date) must come before the message with a missing date,
+    # and the patch must be chosen as root.
+    assert thread.root_msgid == "p@x"
+    assert thread.messages[0].msgid == "p@x"
+    assert thread.messages[-1].msgid == "nodate@x"

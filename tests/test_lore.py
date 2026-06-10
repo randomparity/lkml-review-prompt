@@ -104,3 +104,39 @@ def test_write_manifest_lists_selected_threads(tmp_path):
     write_manifest(tmp_path, ["a1@x", "b1@x"])
     data = json.loads((tmp_path / "manifest.json").read_text())
     assert data["threads"] == ["a1@x", "b1@x"]
+
+
+@respx.mock
+def test_second_run_reuses_cache_for_nonroot_hit(tmp_path):
+    # Only the REPLY (a2@x, non-root) matches the search both runs.
+    feed = _feed([("a2@x", "2024-01-16T00:00:00Z")])
+    respx.get(f"{BASE}/linux-mm/", params__contains={"x": "A"}).respond(text=feed)
+    thread_a = (
+        b"From x\nMessage-ID: <a1@x>\nDate: Mon, 15 Jan 2024 00:00:00 +0000\n\np\n"
+        b"\nFrom x\nMessage-ID: <a2@x>\nIn-Reply-To: <a1@x>\n"
+        b"Date: Tue, 16 Jan 2024 00:00:00 +0000\n\nr\n"
+    )
+    dl = respx.get(f"{BASE}/linux-mm/a2@x/t.mbox.gz").respond(content=gzip.compress(thread_a))
+    spec = ExtractionSpec(
+        list_name="linux-mm", path_globs=("mm/x*",), max_threads=10, refresh_days=14
+    )
+    now = datetime(2024, 6, 1, tzinfo=UTC)  # far outside the refresh window
+    with httpx.Client() as client:
+        fetch_candidates(client, BASE, tmp_path, spec, "dfn:x", now=now)
+        fetch_candidates(client, BASE, tmp_path, spec, "dfn:x", now=now)
+    assert dl.call_count == 1  # second run reused the cache — no re-download
+
+
+@respx.mock
+def test_ranking_uses_true_instant_across_offsets(tmp_path):
+    feed = _feed([("p@x", "x"), ("q@x", "x")])
+    respx.get(f"{BASE}/linux-mm/", params__contains={"x": "A"}).respond(text=feed)
+    tp = b"From x\nMessage-ID: <p@x>\nDate: Mon, 15 Jan 2024 12:00:00 +0000\n\np\n"
+    tq = b"From x\nMessage-ID: <q@x>\nDate: Mon, 15 Jan 2024 10:00:00 -0500\n\nq\n"  # 15:00 UTC
+    respx.get(f"{BASE}/linux-mm/p@x/t.mbox.gz").respond(content=gzip.compress(tp))
+    respx.get(f"{BASE}/linux-mm/q@x/t.mbox.gz").respond(content=gzip.compress(tq))
+    spec = ExtractionSpec(list_name="linux-mm", path_globs=("mm/x*",), max_threads=10)
+    now = datetime(2024, 2, 1, tzinfo=UTC)
+    with httpx.Client() as client:
+        selected = fetch_candidates(client, BASE, tmp_path, spec, "dfn:x", now=now)
+    assert [t.root_msgid for t in selected] == ["q@x", "p@x"]  # q is truly newer

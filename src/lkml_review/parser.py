@@ -5,6 +5,7 @@ from email import message_from_bytes, policy
 from email.message import EmailMessage
 from email.utils import parseaddr, parsedate_to_datetime
 
+from lkml_review.dates import parse_date
 from lkml_review.models import Message, Thread
 
 _FROM_LINE = re.compile(rb"^From .*?$\r?\n", re.MULTILINE)
@@ -136,14 +137,8 @@ def _email_of(author: str) -> str:
 
 
 def _date_key(date: str) -> datetime:
-    """Sort key: parse to an aware datetime; naive→UTC; missing/bad sorts last."""
-    if not date:
-        return datetime.max.replace(tzinfo=UTC)
-    try:
-        dt = datetime.fromisoformat(date)
-    except ValueError:
-        return datetime.max.replace(tzinfo=UTC)
-    return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
+    """Sort key for message ordering: missing/invalid dates sort last."""
+    return parse_date(date) or datetime.max.replace(tzinfo=UTC)
 
 
 def _series_info(subject: str) -> str:

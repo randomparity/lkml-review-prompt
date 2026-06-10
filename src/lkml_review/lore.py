@@ -9,6 +9,7 @@ from urllib.parse import quote, unquote
 import httpx
 from defusedxml import ElementTree  # hardened against XXE / billion-laughs
 
+from lkml_review.dates import parse_date
 from lkml_review.errors import BreadthExceeded
 from lkml_review.models import ExtractionSpec, Thread
 from lkml_review.parser import build_thread, parse_mbox
@@ -117,19 +118,20 @@ def read_manifest(workdir: Path) -> list[str]:
 
 
 def _last_date(thread: Thread) -> str:
-    return max((m.date for m in thread.messages), default="")
+    oldest = datetime.min.replace(tzinfo=UTC)
+    latest = max(thread.messages, key=lambda m: parse_date(m.date) or oldest, default=None)
+    return latest.date if latest else ""
 
 
 def _within_window(last_date: str, now: datetime, days: int) -> bool:
-    if not last_date:
-        return True
-    try:
-        dt = datetime.fromisoformat(last_date)
-    except ValueError:
-        return True
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=UTC)
+    dt = parse_date(last_date)
+    if dt is None:
+        return False  # unknown date: treat as old → reuse the cached copy
     return now - dt <= timedelta(days=days)
+
+
+def _last_instant(thread: Thread) -> datetime:
+    return parse_date(_last_date(thread)) or datetime.min.replace(tzinfo=UTC)
 
 
 def _load_or_download(
@@ -142,17 +144,20 @@ def _load_or_download(
     now: datetime,
     refresh: bool,
 ) -> Thread | None:
-    """Reuse a cached thread unless missing or inside the refresh window."""
-    cached_path = raw_path(workdir, msgid)
-    h = thread_hash(msgid)
+    """Reuse a cached thread unless missing or inside the refresh window.
+
+    The index records every member msgid (hashed) → the thread's ROOT msgid, so
+    a thread reached via a non-root hit still resolves its cached file.
+    """
+    entry = index.get(thread_hash(msgid))
     fresh_enough = (
         not refresh
-        and cached_path.exists()
-        and h in index
-        and not _within_window(index[h].get("last_date", ""), now, spec.refresh_days)
+        and entry is not None
+        and raw_path(workdir, entry["msgid"]).exists()
+        and not _within_window(entry.get("last_date", ""), now, spec.refresh_days)
     )
     if fresh_enough:
-        thread = build_thread(parse_mbox(cached_path.read_bytes()))
+        thread = build_thread(parse_mbox(raw_path(workdir, entry["msgid"]).read_bytes()))
     else:
         try:
             data = download_thread(client, base_url, spec.list_name, msgid)
@@ -160,11 +165,14 @@ def _load_or_download(
             return None
         thread = build_thread(parse_mbox(data))
         store_thread(workdir, thread.root_msgid, data)
-    index[thread_hash(thread.root_msgid)] = {
-        "msgid": thread.root_msgid,
-        "last_date": _last_date(thread),
-        "fetched_at": now.isoformat(),
-    }
+    last = _last_date(thread)
+    fetched = now.isoformat()
+    for m in thread.messages:
+        index[thread_hash(m.msgid)] = {
+            "msgid": thread.root_msgid,
+            "last_date": last,
+            "fetched_at": fetched,
+        }
     return thread
 
 
@@ -194,7 +202,7 @@ def fetch_candidates(
         covered.update(m.msgid for m in thread.messages)
         candidates.append(thread)
 
-    candidates.sort(key=_last_date, reverse=True)
+    candidates.sort(key=_last_instant, reverse=True)
     selected = candidates[: spec.max_threads]
     write_index(workdir, index)
     write_manifest(workdir, [t.root_msgid for t in selected])

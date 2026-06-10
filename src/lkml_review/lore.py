@@ -1,4 +1,9 @@
-from urllib.parse import unquote
+import gzip
+import hashlib
+import json
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote, unquote
 
 import httpx
 from defusedxml import ElementTree  # hardened against XXE / billion-laughs
@@ -53,3 +58,43 @@ def search_hits(
         if len(page) < _PAGE:
             return hits
         offset += _PAGE
+
+
+def thread_hash(root_msgid: str) -> str:
+    return hashlib.sha256(root_msgid.encode()).hexdigest()
+
+
+def raw_path(workdir: Path, root_msgid: str) -> Path:
+    return workdir / "raw" / f"{thread_hash(root_msgid)}.mbox"
+
+
+def download_thread(client: httpx.Client, base_url: str, list_name: str, msgid: str) -> bytes:
+    """Download a thread's gzipped mbox and return the decompressed bytes."""
+    url = f"{base_url}/{list_name}/{quote(msgid)}/t.mbox.gz"
+    resp = client.get(url, headers={"User-Agent": USER_AGENT})
+    resp.raise_for_status()
+    return gzip.decompress(resp.content)
+
+
+def _atomic_write(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_bytes(data)
+    tmp.replace(path)
+
+
+def store_thread(workdir: Path, root_msgid: str, mbox_bytes: bytes) -> Path:
+    """Write a thread's raw mbox atomically, named by sha256 of the root msgid."""
+    path = raw_path(workdir, root_msgid)
+    _atomic_write(path, mbox_bytes)
+    return path
+
+
+def write_index(workdir: Path, index: dict[str, dict[str, Any]]) -> None:
+    """Persist index.json atomically (hash → {msgid, last_date, fetched_at})."""
+    _atomic_write(workdir / "index.json", json.dumps(index, indent=2).encode())
+
+
+def read_index(workdir: Path) -> dict[str, dict[str, Any]]:
+    path = workdir / "index.json"
+    return json.loads(path.read_text()) if path.exists() else {}

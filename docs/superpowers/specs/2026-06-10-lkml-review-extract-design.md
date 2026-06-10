@@ -29,17 +29,21 @@ profile (YAML) + CLI overrides
         │
         ▼
 [1] fetch    — build Xapian query (list, d:date-range, dfn:paths, keywords)
-               → walk ALL lore search result pages (hits are messages)
-               → collapse message hits to unique threads by root msgid
-               → rank threads by most-recent activity, keep top max_threads
-               → download each as t.mbox.gz
+               → walk search result pages (hits are messages) up to the
+                 breadth guard (max_hits); abort loudly if exceeded
+               → collapse message hits to unique CANDIDATE threads by root msgid
+               → download each candidate's t.mbox.gz
+               → rank candidates by TRUE last-message date (from the
+                 downloaded thread), keep top max_threads
                → store raw in workdir/raw/<sha256(root-msgid)>.mbox
+               → write workdir/manifest.json (the selected thread set)
         │
         ▼
-[2] extract  — parse mboxes into Thread/Message/Patch models, apply
-               post-filters lore cannot express (min reply count, exact
-               path globs against the real diffstat), group series
-               revisions (v1..vN) into Series units
+[2] extract  — read the threads named in workdir/manifest.json (NOT a glob
+                 of raw/), parse into Thread/Message/Patch models, apply
+                 post-filters lore cannot express (min reply count, exact
+                 path globs against the real diffstat), group series
+                 revisions (v1..vN) into Series units
                → write workdir/corpus.json
         │
         ▼
@@ -51,30 +55,47 @@ profile (YAML) + CLI overrides
   and keywords go into the Xapian query so only matching threads are
   downloaded. Local filters only refine (`dfn:` matching is token-based, so
   exact globs are re-checked locally).
-- **Search hits are messages, not threads.** Fetch deduplicates hits to
-  threads before downloading: pagination is walked to exhaustion, hits
-  collapse to their thread root msgid, and `max_threads` selects
-  deterministically by most-recent thread activity. One thread = one raw
-  file, named by sha256 of the root msgid (raw message-ids are not
-  filesystem-safe); an `index.json` in the workdir maps hash → msgid →
-  fetch timestamp.
-- **Raw mboxes are kept** in the workdir: `extract`/`render` re-run offline
-  without re-fetching. Downloads write to a temp name and rename on
-  completion, so a file's presence always means it is complete.
+- **Search hits are messages, not threads, and the ranking key is not in the
+  hits.** A query filtered by `dfn:`/keywords only surfaces *matching*
+  messages — a `Reviewed-by:` reply or a "this still races" objection carries
+  no diff and usually none of the keywords, so it never appears as a hit.
+  "Most-recent activity" computed from hits would therefore be biased toward
+  recent *patches* and against recent *discussion* — the opposite of what we
+  want. So fetch collapses hits to **candidate** threads by root msgid,
+  downloads each candidate's `t.mbox.gz`, and only then ranks by the thread's
+  true last-message date, keeping the top `max_threads`. This costs the
+  bandwidth of downloading candidates we may drop; the breadth guard
+  (`max_hits`, default 2,000) bounds that cost and turns an over-broad profile
+  into a loud, fast failure ("query matched >max_hits messages; narrow the
+  profile or raise --max-hits") rather than a multi-minute silent grind
+  against lore.
+- **One thread = one raw file**, named by sha256 of the root msgid (raw
+  message-ids are not filesystem-safe). `index.json` in the workdir maps
+  hash → msgid → last-message date → fetch timestamp, and is written
+  atomically (temp + rename) so a killed run never leaves it inconsistent
+  with `raw/`; if absent or stale it is rebuilt from the `raw/` files.
+- **Cache vs. corpus membership are separate.** `raw/` is a content *cache*
+  keyed by thread hash — it accumulates across runs and may hold threads that
+  fell out of later selections. `manifest.json` is the *membership list* for
+  one run: the exact thread set `extract` turns into the corpus. This keeps
+  "same profile → same corpus" true across repeated runs even as the cache
+  grows, and makes `max_threads` meaningful on every run, not just the first.
+  Downloads write to a temp name and rename on completion, so a file's
+  presence always means it is complete.
 - **`run` subcommand** chains all three; individual subcommands exist for
   iteration.
 - **Workdir** defaults to `./workdir/<profile-name>/`, overridable with
-  `--workdir`. All artifacts (raw mboxes, corpus.json, digests, errors) live
-  under it.
+  `--workdir`. All artifacts (raw mboxes, `index.json`, `manifest.json`,
+  `corpus.json`, digests, errors) live under it.
 
 ## Components
 
 | Module | Purpose |
 |--------|---------|
 | `profiles.py` | Load YAML profile, merge CLI overrides, produce validated `ExtractionSpec` |
-| `lore.py` | Build Xapian query string; HTTP client for lore (search → message-ids → `/<list>/<msgid>/t.mbox.gz`); polite rate limiting |
+| `lore.py` | Build Xapian query string; HTTP client for lore (paginated search under the `max_hits` guard → candidate thread roots → `/<list>/<msgid>/t.mbox.gz`); rank candidates by true last-message date; write `manifest.json` + atomic `index.json`; polite rate limiting |
 | `parser.py` | mbox → models: MIME/charset decoding, patch detection, diffstat path parsing, quoted-text stripping, threading via `In-Reply-To`/`References` |
-| `filters.py` | Post-fetch refinement: exact path globs, minimum discussion depth, grouping of patch-series revisions (v1/v2/v3) into one series unit |
+| `filters.py` | Post-fetch refinement: exact path globs, minimum discussion depth, grouping of patch-series revisions (v1/v2/v3) into one series unit by normalized-subject + author + list + time window |
 | `corpus.py` | Serialize models ↔ `corpus.json` |
 | `render.py` | Corpus → markdown digests + index |
 | `cli.py` | `fetch` / `extract` / `render` / `run` subcommands |
@@ -85,7 +106,8 @@ Frozen dataclasses, mirrored 1:1 in the JSON corpus:
 
 ```
 ExtractionSpec: list, since/until, path_globs, keywords, min_replies,
-                max_threads, refresh_days, max_digest_lines
+                max_threads, max_hits, refresh_days, series_window_days,
+                max_digest_lines
 Message:  msgid, author, date, subject, in_reply_to, body_text,
           is_patch, patch_paths, diffstat, role   # role: patch|review|author-reply
 Thread:   root_msgid, subject, series_info (e.g. v2, 3/5),
@@ -101,6 +123,18 @@ objection was already resolved. All revisions' discussion is kept; only
 duplicate patch *bodies* may be elided in rendering (the latest revision's
 diff is shown in full, earlier revisions keep discussion plus diffstat).
 
+Grouping is heuristic, because v1 and v2 of a series are *separate threads
+with distinct message-ids and no `References` linkage* — only the subject
+connects them. The grouping key is: **normalized subject** (strip the
+`[PATCH vN M/K]` / `RFC` / `RESEND` prefix and the `vN` token, lowercase,
+collapse whitespace) **+ same author + same list + within a bounded time
+window** (`series_window_days`, default 120). Known failure modes the design
+accepts: a series whose subject was reworded between revisions splits into
+two `Series`; two unrelated patches with identical normalized subjects from
+the same author merge. Both are bounded by the time window and pinned by
+golden fixtures (see Testing) — a reworded-subject fixture documents the
+split behavior so a future "fix" cannot regress it silently.
+
 ## Profile format
 
 `profiles/mm-hugetlb.yaml`:
@@ -110,7 +144,9 @@ list: linux-mm
 paths: ["mm/hugetlb*", "include/linux/hugetlb*"]
 keywords: ["race", "refcount"]   # optional
 min_replies: 2                   # drop drive-by patches nobody reviewed
-max_threads: 50                  # cap corpus size for token budgets
+max_threads: 50                  # corpus membership cap (by recent activity)
+max_hits: 2000                   # breadth guard; abort if search exceeds this
+series_window_days: 120          # max span for grouping v1..vN of a series
 ```
 
 CLI overrides any field: `lkml-review run --profile mm-hugetlb --since 2024-01`.
@@ -124,7 +160,7 @@ CLI overrides any field: `lkml-review run --profile mm-hugetlb --since 2024-01`.
 - **Date range selects threads, not messages**: a thread qualifies if any
   message falls in range, and qualifying threads are kept whole — including
   messages outside the range — because truncating a conversation mid-thread
-  destroys review context. Out-of-range threads roots are normal (review
+  destroys review context. Out-of-range thread roots are normal (review
   replies often arrive weeks after the patch).
 - The final assembled Xapian query string is always printed so users can
   refine it or paste it into lore's web UI.
@@ -149,6 +185,10 @@ blows any budget regardless of `max_threads`.
 - Single shared `httpx` client, sequential downloads with a small delay
   between thread fetches, honest `User-Agent`. No parallel requests — lore is
   community infrastructure.
+- Search pagination is bounded by `max_hits`: if the result count exceeds it,
+  fetch aborts before downloading anything and tells the user to narrow the
+  profile or raise `--max-hits`. An over-broad query fails fast and loud, not
+  with a silent multi-minute crawl.
 - Retry with exponential backoff on 429/5xx (3 attempts); a thread that still
   fails is logged and skipped, and the run summary reports
   `fetched: N, failed: M` instead of aborting.
@@ -182,6 +222,11 @@ blows any budget regardless of `max_threads`.
   output, including that named reviewer comments appear adjacent to the
   hunks they quote. Quoted-text stripping is the most heuristic code in the
   pipeline, and golden files are what keep it honest under change.
+- **Series grouping is pinned by fixtures too**: a multi-revision series with
+  a reworded subject between revisions (documents the accepted split), and two
+  same-titled unrelated patches from one author (documents the merge bound by
+  `series_window_days`). These lock the grouping heuristic's known failure
+  modes so a later change cannot alter them unnoticed.
 - The lore HTTP layer is tested against `respx`-mocked responses (search page
   + mbox.gz bytes). No live-network tests in CI.
 - One optional `@pytest.mark.live` smoke test against lore for manual runs.

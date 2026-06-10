@@ -28,7 +28,8 @@ Three stages, each writing an on-disk artifact so stages re-run independently:
 profile (YAML) + CLI overrides
         │
         ▼
-[1] fetch    — build Xapian query (list, d:date-range, dfn:paths, keywords)
+[1] fetch    — build Xapian query (list, dfn: path-tokens, keywords;
+                 date filtered locally, see Query semantics)
                → walk search result pages (hits are messages) up to the
                  breadth guard (max_hits); abort loudly if exceeded
                → collapse message hits to unique CANDIDATE threads by root msgid
@@ -40,10 +41,10 @@ profile (YAML) + CLI overrides
         │
         ▼
 [2] extract  — read the threads named in workdir/manifest.json (NOT a glob
-                 of raw/), parse into Thread/Message/Patch models, apply
-                 post-filters lore cannot express (min reply count, exact
-                 path globs against the real diffstat), group series
-                 revisions (v1..vN) into Series units
+                 of raw/), parse into Thread/Message/Patch models, then in
+                 order: (a) exact path-glob + date refinement per thread,
+                 (b) group series revisions (v1..vN) into Series units,
+                 (c) drop Series below min_replies (summed across revisions)
                → write workdir/corpus.json
         │
         ▼
@@ -51,10 +52,12 @@ profile (YAML) + CLI overrides
                (one file per series) + index.md summarizing the set
 ```
 
-- **lore does the heavy filtering.** Date range, list, diff-filename (`dfn:`)
-  and keywords go into the Xapian query so only matching threads are
-  downloaded. Local filters only refine (`dfn:` matching is token-based, so
-  exact globs are re-checked locally).
+- **lore does the coarse filtering.** List, diff-filename (`dfn:` path
+  tokens) and keywords go into the Xapian query so only candidate threads are
+  downloaded. The query is deliberately broad (token-based `dfn:`, no date
+  constraint); local filters then refine — exact path globs against the real
+  diffstat, and date qualification across the whole thread (see Query
+  semantics for why date is local).
 - **Search hits are messages, not threads, and the ranking key is not in the
   hits.** A query filtered by `dfn:`/keywords only surfaces *matching*
   messages — a `Reviewed-by:` reply or a "this still races" objection carries
@@ -95,7 +98,7 @@ profile (YAML) + CLI overrides
 | `profiles.py` | Load YAML profile, merge CLI overrides, produce validated `ExtractionSpec` |
 | `lore.py` | Build Xapian query string; HTTP client for lore (paginated search under the `max_hits` guard → candidate thread roots → `/<list>/<msgid>/t.mbox.gz`); rank candidates by true last-message date; write `manifest.json` + atomic `index.json`; polite rate limiting |
 | `parser.py` | mbox → models: MIME/charset decoding, patch detection, diffstat path parsing, quoted-text stripping, threading via `In-Reply-To`/`References` |
-| `filters.py` | Post-fetch refinement: exact path globs, minimum discussion depth, grouping of patch-series revisions (v1/v2/v3) into one series unit by normalized-subject + author + list + time window |
+| `filters.py` | Post-fetch refinement in order: (a) exact path globs + date qualification per thread, (b) group patch-series revisions (v1/v2/v3) into a Series by normalized-subject + author + list + time window, (c) drop Series below `min_replies` (summed across revisions, so a sparsely-replied latest revision never strands a well-reviewed series) |
 | `corpus.py` | Serialize models ↔ `corpus.json` |
 | `render.py` | Corpus → markdown digests + index |
 | `cli.py` | `fetch` / `extract` / `render` / `run` subcommands |
@@ -153,15 +156,27 @@ CLI overrides any field: `lkml-review run --profile mm-hugetlb --since 2024-01`.
 
 ### Query semantics
 
-- **Keywords** are OR'd with each other, then AND'd with the path and date
-  criteria: `(race OR refcount) AND dfn:… AND d:…`. A keyword may match any
-  message in a thread, not only the patch.
-- **Paths** are OR'd with each other (`dfn:a OR dfn:b`).
-- **Date range selects threads, not messages**: a thread qualifies if any
-  message falls in range, and qualifying threads are kept whole — including
-  messages outside the range — because truncating a conversation mid-thread
-  destroys review context. Out-of-range thread roots are normal (review
-  replies often arrive weeks after the patch).
+- **Keywords** are OR'd with each other, then AND'd with the path tokens:
+  `(race OR refcount) AND (dfn:…)`. A keyword may match any message in a
+  thread, not only the patch. (Date is not part of the query — see below.)
+- **Paths → `dfn:` tokens.** `dfn:` matches *tokenized* path components, not
+  globs, so a profile glob cannot be passed through verbatim. The query uses
+  the **longest literal path segment before the first wildcard** as the
+  `dfn:` token (`mm/hugetlb*` → `dfn:hugetlb`, `drivers/net/foo*.c` →
+  `dfn:foo`); multiple paths are OR'd (`dfn:hugetlb OR dfn:foo`). This token
+  is deliberately broad — it over-selects — and the full glob is re-applied
+  locally against each thread's real diffstat (lines above). A path that is
+  all wildcard before any literal segment is a profile error, rejected at
+  validation.
+- **Date range is applied locally on whole threads, not in the query.** The
+  `d:` filter is intentionally *omitted* from the Xapian query, because an
+  AND'd `d:` would only return messages whose own date is in range — a series
+  whose patch predates `--since` but whose review replies land in-range would
+  produce no hits (replies carry no diff, so they fail `dfn:` too) and be
+  missed entirely. Instead, candidates are gathered without a date constraint
+  (bounded by `max_hits`), and a thread qualifies if **any** of its messages
+  falls in range; qualifying threads are kept whole. This is the only way the
+  "kept whole, qualifies on any message" promise is actually achievable.
 - The final assembled Xapian query string is always printed so users can
   refine it or paste it into lore's web UI.
 
@@ -179,6 +194,12 @@ via `max_digest_lines`); beyond the cap, the largest patch bodies are elided
 first (replaced by their diffstat), then oldest-revision discussion. The cap
 is what makes "token-efficient" enforceable — a 60-patch series otherwise
 blows any budget regardless of `max_threads`.
+
+**Clean output.** `render` truncates `workdir/digests/` before writing, so the
+directory always equals the current corpus exactly. Without this, a run that
+produces fewer series leaves orphaned `<NNN>-*.md` files behind, and the
+downstream agent — told to consume the digests directory — would silently
+ingest stale series from a previous run mixed with the current set.
 
 ## Network behavior
 
@@ -210,6 +231,10 @@ blows any budget regardless of `max_threads`.
   (lenient only toward third-party data we cannot fix).
 - Zero search results is a normal outcome, reported with the final Xapian
   query string shown so the user can refine it — not an exception.
+- Zero threads *after local filtering* (search matched, but path globs, date
+  range, or `min_replies` removed everything) is likewise a clean outcome,
+  reported with a count per filter stage ("12 candidates → 0 after path glob")
+  so the user knows which criterion to loosen — not a silent empty corpus.
 
 ## Testing
 

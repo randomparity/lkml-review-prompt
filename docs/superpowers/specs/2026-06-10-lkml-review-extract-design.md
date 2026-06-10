@@ -87,9 +87,9 @@ profile (YAML) + CLI overrides
   presence always means it is complete.
 - **`run` subcommand** chains all three; individual subcommands exist for
   iteration.
-- **Workdir** defaults to `./workdir/<profile-name>/`, overridable with
+- **Workdir** defaults to `./workdir/<list-name>/`, overridable with
   `--workdir`. All artifacts (raw mboxes, `index.json`, `manifest.json`,
-  `corpus.json`, digests, errors) live under it.
+  `corpus.json`, `digests/`) live under it.
 
 ## Components
 
@@ -190,10 +190,13 @@ appears in full; earlier revisions show discussion plus diffstat only. An
 `index.md` summarizes the whole set.
 
 **Size bound:** a single digest is capped (default 8,000 lines, configurable
-via `max_digest_lines`); beyond the cap, the largest patch bodies are elided
-first (replaced by their diffstat), then oldest-revision discussion. The cap
-is what makes "token-efficient" enforceable — a 60-patch series otherwise
-blows any budget regardless of `max_threads`.
+via `max_digest_lines`). The cap is what makes "token-efficient" enforceable —
+a 60-patch series otherwise blows any budget regardless of `max_threads`. The
+v1 implementation enforces the cap by truncating the rendered digest to
+`max_digest_lines` and appending a `_[digest truncated…]_` marker. (A future
+refinement could elide more intelligently — largest patch bodies down to their
+diffstat first, then oldest-revision discussion — but the blunt cap with a
+visible marker is the shipped behavior.)
 
 **Clean output.** `render` truncates `workdir/digests/` before writing, so the
 directory always equals the current corpus exactly. Without this, a run that
@@ -226,9 +229,13 @@ ingest stale series from a previous run mixed with the current set.
 
 - Profile/CLI validation fails before any network I/O, naming the offending
   field (fail fast on inputs we control).
-- A malformed individual email never kills a run: it is quarantined to
-  `workdir/errors/` with a logged reason and the thread proceeds without it
-  (lenient only toward third-party data we cannot fix).
+- A malformed individual email never kills a run (lenient only toward
+  third-party data we cannot fix): the stdlib email parser is tolerant and
+  yields a best-effort `Message` rather than raising, and a thread whose
+  download fails after retries is skipped and counted in the run summary
+  (`failed: M`). The v1 implementation does not write a separate
+  `workdir/errors/` quarantine dir — the tolerant parse plus skip-and-count is
+  the shipped behavior.
 - Zero search results is a normal outcome, reported with the final Xapian
   query string shown so the user can refine it — not an exception.
 - Zero threads *after local filtering* (search matched, but path globs, date
